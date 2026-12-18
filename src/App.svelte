@@ -1,12 +1,13 @@
 <script>
   import { onMount } from 'svelte'
-  import { Plus, Trash2, RefreshCw, LogOut, LogIn, Settings, UserPlus, KeyRound, History, Pencil, X, Copy, Activity } from '@lucide/svelte'
+  import { Plus, Trash2, RefreshCw, LogOut, LogIn, Settings, UserPlus, KeyRound, History, Pencil, X, Copy, Activity, Network, Sun, Moon, Monitor, AlertTriangle } from '@lucide/svelte'
   import { api, joinToken } from './api.js'
   import qrcode from 'qrcode-generator'
-  import { t, LANGS } from './i18n.js'
+  import { t, LANGS, isRtl } from './i18n.js'
   import Mark from './Mark.svelte'
 
   let lang = $state(localStorage.getItem('fp_lang') || 'en')
+  let theme = $state(localStorage.getItem('fp_theme') || 'system')
   let authed = $state(api.isAuthed())
   let username = $state('admin')
   let password = $state('')
@@ -35,6 +36,9 @@
   let error = $state(null)
   let copied = $state('')
 
+  // RF Modal state (replaces browser confirm/prompt)
+  let modal = $state(null) // { kind: 'deleteNetwork' | 'revokeInvite', network?, invite?, confirmInput? }
+
   // Detail drawer
   let drawer = $state(null) // the device object, or null
   let tab = $state('overview')
@@ -53,8 +57,21 @@
 
   const T = (k) => t(lang, k)
   const setLang = (l) => { lang = l; localStorage.setItem('fp_lang', l) }
+  const setTheme = (m) => { theme = m; localStorage.setItem('fp_theme', m) }
   const fmtTime = (ts) => new Date(ts).toLocaleString()
   const NOW = () => Math.floor(Date.now() / 1000)
+
+  $effect(() => {
+    document.documentElement.lang = lang
+    document.documentElement.dir = isRtl(lang) ? 'rtl' : 'ltr'
+  })
+  $effect(() => {
+    if (theme === 'light' || theme === 'dark') {
+      document.documentElement.dataset.theme = theme
+    } else {
+      delete document.documentElement.dataset.theme
+    }
+  })
 
   function humanBytes(n) {
     n = Number(n) || 0
@@ -91,7 +108,7 @@
     loginError = false
     try { const r = await api.login(username.trim(), password); password = ''; me = r.username; authed = true; loadNetworks() } catch (e) { loginError = true }
   }
-  function signOut() { api.logout(); authed = false; showSettings = false; networks = []; selected = null; devices = []; lastInvite = null; drawer = null }
+  function signOut() { api.logout(); authed = false; showSettings = false; networks = []; selected = null; devices = []; lastInvite = null; drawer = null; modal = null }
 
   async function guard(fn) {
     error = null
@@ -103,7 +120,7 @@
   }
   function friendlyError(e) {
     const s = String(e)
-    if (s.includes('502') || s.includes('Failed to fetch')) return T('errUnreachable') || 'Cannot reach the control-server.'
+    if (s.includes('502') || s.includes('Failed to fetch')) return T('errUnreachable')
     return s
   }
 
@@ -112,33 +129,42 @@
     if (!newNetName.trim()) return
     await guard(async () => { await api.createNetwork(newNetName.trim()); newNetName = ''; await loadNetworks() })
   }
-  async function deleteNetwork() {
-    const network = selected
-    if (!network || !confirm(`${T('deleteNetworkWarning')} ${network.name}`)) return
-    if (prompt(`${T('confirmNetworkId')} ${network.id}`) !== network.id) return
-    await guard(async () => {
-      await api.deleteNetwork(network.id)
-      if (selected?.id === network.id) { selected = null; devices = []; invites = []; lastInvite = null; drawer = null }
-      await loadNetworks()
-    })
+  function openDeleteNetworkModal() {
+    if (!selected) return
+    modal = { kind: 'deleteNetwork', network: selected, confirmInput: '' }
   }
-  async function revokeInvite(inv) {
-    const network = selected
-    if (!network || !confirm(T('revokeInviteWarning'))) return
-    await guard(async () => {
-      await api.revokeInvite(network.id, inv.code)
-      if (selected?.id === network.id) {
-        invites = invites.filter((item) => item.code !== inv.code)
-        if (lastInvite?.code === inv.code) lastInvite = null
-      }
-    })
+  function openRevokeInviteModal(inv) {
+    if (!selected) return
+    modal = { kind: 'revokeInvite', network: selected, invite: inv }
+  }
+  async function submitModal() {
+    if (!modal) return
+    if (modal.kind === 'deleteNetwork') {
+      const network = modal.network
+      if (modal.confirmInput.trim() !== network.id) return
+      modal = null
+      await guard(async () => {
+        await api.deleteNetwork(network.id)
+        if (selected?.id === network.id) { selected = null; devices = []; invites = []; lastInvite = null; drawer = null }
+        await loadNetworks()
+      })
+    } else if (modal.kind === 'revokeInvite') {
+      const { network, invite } = modal
+      modal = null
+      await guard(async () => {
+        await api.revokeInvite(network.id, invite.code)
+        if (selected?.id === network.id) {
+          invites = invites.filter((item) => item.code !== invite.code)
+          if (lastInvite?.code === invite.code) lastInvite = null
+        }
+      })
+    }
   }
   async function selectNetwork(n) {
     selected = n; lastInvite = null; drawer = null
     await guard(async () => { devices = await api.listDevices(n.id); await refreshStats(); await loadInvites() })
   }
   async function loadInvites() { if (!selected) return; try { invites = await api.listInvites(selected.id) } catch (e) { if (e.status === 401 || e.status === 403) reportError(e) } }
-  // An invite is used (consumed), expired, or still unused/redeemable.
   function inviteStatus(inv) {
     if (inv.uses > 0 && (inv.max_uses == null || inv.uses >= inv.max_uses)) return 'used'
     if (inv.expires_at && NOW() >= inv.expires_at) return 'expired'
@@ -174,7 +200,7 @@
     if (!selected) return
     await guard(async () => {
       const expiresAt = inviteExpiry ? NOW() + inviteExpiry * 60 : null
-      lastInvite = await api.createInvite(selected.id, 1, expiresAt) // single-use by default
+      lastInvite = await api.createInvite(selected.id, 1, expiresAt)
       await loadInvites()
     })
   }
@@ -209,7 +235,6 @@
     })
   }
   function closeDrawer() { drawer = null }
-  async function loadRoutes() { if (!drawer) return; try { routes = await api.deviceRoutes(drawer.id) } catch (e) { if (e.status === 401 || e.status === 403) reportError(e) } }
   async function approveRoute(r) { await guard(async () => { await api.approveRoute(r.id); routes = await api.deviceRoutes(drawer.id); cfg = await api.deviceConfig(drawer.id) }) }
   async function removeRoute(r) { await guard(async () => { await api.deleteRoute(r.id); routes = await api.deviceRoutes(drawer.id); cfg = await api.deviceConfig(drawer.id) }) }
   async function loadDeviceStats() {
@@ -237,9 +262,6 @@
     if (!routePrefix.trim() || !drawer) return
     await guard(async () => { await api.advertiseRoute(drawer.id, routePrefix.trim()); routePrefix = ''; routes = await api.deviceRoutes(drawer.id) })
   }
-  // One-click: make this device a full-tunnel exit (advertise + approve 0.0.0.0/0).
-  // Declaring an exit is privileged, so it is an explicit admin action. Idempotent:
-  // reuse an existing 0.0.0.0/0 route, only approving if still pending.
   let exitRoute = $derived(routes.find((r) => r.prefix === '0.0.0.0/0'))
   async function setAsExit() {
     if (!drawer) return
@@ -255,7 +277,6 @@
     await guard(async () => { await api.deleteRoute(exitRoute.id); routes = await api.deviceRoutes(drawer.id); cfg = await api.deviceConfig(drawer.id) })
   }
 
-  // wg showconf-style render from the control config + device record.
   function wgConf(d, c) {
     if (!c) return ''
     const lines = ['[Interface]', `# device: ${d.name}`]
@@ -269,7 +290,6 @@
     }
     return lines.join('\n')
   }
-  // Merge config peers with their live stats (transport / handshake / bytes).
   function peerRows(c, s) {
     const byKey = {}
     for (const p of (s?.peers || [])) byKey[p.public_key] = p
@@ -297,15 +317,21 @@
 
   onMount(() => {
     if (api.isAuthed()) { loadNetworks(); api.me().then((r) => (me = r.username)).catch(reportError) }
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        if (modal) modal = null
+        else if (drawer) closeDrawer()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
   })
 
-  // Poll the network traffic rollup every 5s while a network is selected.
   $effect(() => {
     if (!selected || !authed) return
     const id = setInterval(refreshStats, 2000)
     return () => clearInterval(id)
   })
-  // Poll the device stats every 5s while the Traffic tab is open.
   $effect(() => {
     if (!drawer || tab !== 'traffic') return
     loadDeviceStats()
@@ -314,323 +340,389 @@
   })
 </script>
 
-{#snippet langSwitch()}
-  <div class="flex overflow-hidden rounded-md border border-line text-xs">
-    {#each LANGS as l}
-      <button class="px-2 py-1 {lang === l.code ? 'bg-brand text-white' : 'bg-surface text-muted hover:text-fg'}" onclick={() => setLang(l.code)}>{l.label}</button>
-    {/each}
+{#snippet themeSwitch()}
+  <div class="inline-flex items-center gap-0.5 rounded-[6px] border border-line-soft bg-surface p-0.5 text-xs" role="group" aria-label="Theme">
+    <button class="inline-flex items-center gap-1 rounded-[4px] px-2 py-1 transition-colors {theme === 'system' ? 'bg-card text-fg font-semibold border border-line' : 'text-muted hover:text-fg'}" onclick={() => setTheme('system')} title={T('themeSystem')}><Monitor size={13} /></button>
+    <button class="inline-flex items-center gap-1 rounded-[4px] px-2 py-1 transition-colors {theme === 'light' ? 'bg-card text-fg font-semibold border border-line' : 'text-muted hover:text-fg'}" onclick={() => setTheme('light')} title={T('themeLight')}><Sun size={13} /></button>
+    <button class="inline-flex items-center gap-1 rounded-[4px] px-2 py-1 transition-colors {theme === 'dark' ? 'bg-card text-fg font-semibold border border-line' : 'text-muted hover:text-fg'}" onclick={() => setTheme('dark')} title={T('themeDark')}><Moon size={13} /></button>
   </div>
 {/snippet}
 
-{#snippet pill(text, kind)}
-  <span class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs
-    {kind === 'ok' ? 'bg-ok/15 text-ok' : kind === 'danger' ? 'bg-danger/15 text-danger' : 'bg-surface2 text-muted'}">{text}</span>
+{#snippet langSwitch()}
+  <select
+    aria-label="Language"
+    class="h-8 rounded-lg border border-input-border bg-input px-2.5 text-xs text-fg"
+    value={lang}
+    onchange={(e) => setLang(e.currentTarget.value)}
+  >
+    {#each LANGS as l}
+      <option value={l.code}>{l.label}</option>
+    {/each}
+  </select>
+{/snippet}
+
+{#snippet chip(text, kind)}
+  <span class="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-xs font-medium
+    {kind === 'ok' ? 'bg-ok-bg text-ok' : kind === 'warn' ? 'bg-warn-bg text-warn' : kind === 'danger' ? 'bg-danger-bg text-danger' : 'border border-line-strong bg-surface text-fg'}">{text}</span>
 {/snippet}
 
 {#if !authed}
   <main class="mx-auto flex min-h-screen max-w-sm flex-col justify-center p-8 font-sans">
     <div class="mb-5 flex items-center gap-2">
-      <h1 class="flex items-center gap-2 text-xl font-bold"><Mark size={26} /> fluxpeer</h1>
-      <div class="ml-auto">{@render langSwitch()}</div>
+      <h1 class="flex items-center gap-2 text-xl font-semibold text-fg"><Mark size={26} /> fluxpeer</h1>
+      <div class="ms-auto flex items-center gap-2">{@render themeSwitch()}{@render langSwitch()}</div>
     </div>
-    <div class="rounded-xl border border-line bg-surface p-6 shadow-lg">
-      <h2 class="mb-1 text-lg font-semibold">{T('signInTitle')}</h2>
-      <p class="mb-4 text-xs text-muted">{T('signInHint')}</p>
-      <input class="mb-3 w-full rounded-md border border-line bg-bg px-3 py-2 text-sm" placeholder={T('username')} bind:value={username} onkeydown={(e) => e.key === 'Enter' && signIn()} />
-      <input type="password" class="mb-3 w-full rounded-md border border-line bg-bg px-3 py-2 text-sm" placeholder={T('password')} bind:value={password} onkeydown={(e) => e.key === 'Enter' && signIn()} />
-      {#if loginError}<p class="mb-3 text-sm text-danger">{T('wrongPassword')}</p>{/if}
-      <button class="inline-flex w-full items-center justify-center gap-1 rounded-md bg-brand px-3 py-2 text-sm font-medium text-white hover:bg-brand-strong" onclick={signIn}>
+    <div class="rounded-[10px] border border-line bg-card p-6">
+      <h2 class="mb-1 text-[17px] font-semibold text-fg">{T('signInTitle')}</h2>
+      <p class="mb-4 text-[13px] text-muted">{T('signInHint')}</p>
+      <input class="mb-3 h-10 w-full rounded-lg border border-input-border bg-input px-3 text-sm text-fg" placeholder={T('username')} bind:value={username} onkeydown={(e) => e.key === 'Enter' && signIn()} />
+      <input type="password" class="mb-3 h-10 w-full rounded-lg border border-input-border bg-input px-3 text-sm text-fg" placeholder={T('password')} bind:value={password} onkeydown={(e) => e.key === 'Enter' && signIn()} />
+      {#if loginError}<p class="mb-3 rounded-[6px] bg-danger-bg px-3 py-2 text-[13px] text-danger">{T('wrongPassword')}</p>{/if}
+      <button class="inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-lg bg-primary px-3 text-sm font-medium text-on-primary hover:bg-primary-hover" onclick={signIn}>
         <LogIn size={15} /> {T('signIn')}
       </button>
     </div>
   </main>
 {:else}
-  <main class="mx-auto max-w-5xl p-6 font-sans md:p-8">
-    <div class="mb-6 flex items-center gap-3">
-      <h1 class="flex items-center gap-2 text-2xl font-bold"><Mark size={28} /> fluxpeer <span class="text-sm font-normal text-muted">admin</span></h1>
-      {#if me}<span class="rounded-md bg-surface2 px-2 py-0.5 text-xs text-muted">{me}</span>{/if}
-      <div class="ml-auto">{@render langSwitch()}</div>
-      <button class="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2.5 py-1.5 text-sm text-muted hover:text-fg" onclick={openSettings}><Settings size={14} /> {T('settings')}</button>
-      <button class="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2.5 py-1.5 text-sm text-muted hover:text-fg" onclick={signOut}><LogOut size={14} /> {T('logout')}</button>
-    </div>
+  <div class="min-h-screen bg-bg text-fg font-sans">
+    <header class="border-b border-line bg-bg">
+      <div class="mx-auto flex h-16 max-w-6xl items-center gap-3 px-6 md:px-8">
+        <h1 class="flex items-center gap-2.5 text-xl font-semibold tracking-tight text-fg"><Mark size={26} /> fluxpeer <span class="text-[13px] font-normal text-muted">admin</span></h1>
+        {#if me}<span class="rounded-lg border border-line-strong bg-surface px-2 py-0.5 text-xs text-fg">{me}</span>{/if}
+        <div class="ms-auto flex items-center gap-2">
+          {@render themeSwitch()}
+          {@render langSwitch()}
+          <button class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line-strong bg-card px-3 text-[13px] font-medium text-fg hover:bg-selected" onclick={openSettings}><Settings size={14} /> {T('settings')}</button>
+          <button class="inline-flex h-8 items-center gap-1.5 rounded-lg bg-surface px-3 text-[13px] font-medium text-fg hover:bg-selected" onclick={signOut}><LogOut size={14} /> {T('logout')}</button>
+        </div>
+      </div>
+    </header>
 
-    {#if error}<p class="mb-4 rounded-md border border-danger/30 bg-danger/10 p-3 text-sm text-danger">{error}</p>{/if}
+    <main class="mx-auto max-w-6xl p-6 md:p-8">
+      {#if error}
+        <div class="mb-5 flex items-center gap-2 rounded-[6px] bg-danger-bg px-3.5 py-2.5 text-[13px] text-danger">
+          <AlertTriangle size={15} class="shrink-0" />
+          <span class="flex-1">{error}</span>
+          <button class="text-xs font-medium text-fg hover:underline" onclick={() => (error = null)}>{T('close')}</button>
+        </div>
+      {/if}
 
-    {#if showSettings}
-      <section class="mb-8 rounded-xl border border-line bg-surface p-5">
-        <div class="grid gap-6 md:grid-cols-2">
-          <div>
-            <h3 class="mb-3 flex items-center gap-1 text-sm font-semibold"><KeyRound size={15} /> {T('changePassword')}</h3>
-            <input type="password" class="mb-2 w-full rounded-md border border-line bg-bg px-3 py-1.5 text-sm" placeholder={T('currentPassword')} bind:value={oldPw} />
-            <input type="password" class="mb-2 w-full rounded-md border border-line bg-bg px-3 py-1.5 text-sm" placeholder={T('newPassword')} bind:value={newPw} />
-            <button class="rounded-md bg-brand px-3 py-1.5 text-sm text-white hover:bg-brand-strong" onclick={changePassword}>{T('save')}</button>
-            {#if pwMsg}<p class="mt-2 text-sm {pwMsg.ok ? 'text-ok' : 'text-danger'}">{pwMsg.ok ? T('passwordChanged') : T('passwordError')}</p>{/if}
-          </div>
-          <div>
-            <h3 class="mb-3 flex items-center gap-1 text-sm font-semibold"><UserPlus size={15} /> {T('admins')}</h3>
-            <ul class="mb-3 divide-y divide-line rounded-md border border-line">
-              {#each admins as a (a)}
-                <li class="flex items-center gap-2 px-3 py-2 text-sm">
-                  <span class="font-medium">{a}</span>
-                  {#if a === me}<span class="text-xs text-muted">({T('you')})</span>{/if}
-                  {#if a !== me}<button class="ml-auto text-xs text-danger hover:underline" onclick={() => removeAdmin(a)}>{T('remove')}</button>{/if}
-                </li>
-              {/each}
-            </ul>
-            <div class="flex flex-wrap gap-2">
-              <input class="min-w-0 flex-1 rounded-md border border-line bg-bg px-3 py-1.5 text-sm" placeholder={T('username')} bind:value={newAdminUser} />
-              <input type="password" class="min-w-0 flex-1 rounded-md border border-line bg-bg px-3 py-1.5 text-sm" placeholder={T('password')} bind:value={newAdminPass} />
-              <button class="inline-flex items-center gap-1 rounded-md border border-line bg-surface2 px-3 py-1.5 text-sm" onclick={addAdmin}><Plus size={13} /> {T('addAdmin')}</button>
+      {#if showSettings}
+        <section class="mb-6 rounded-[10px] border border-line bg-card p-5">
+          <div class="grid gap-6 md:grid-cols-2">
+            <div>
+              <h3 class="mb-3 flex items-center gap-1.5 text-[15px] font-semibold"><KeyRound size={15} /> {T('changePassword')}</h3>
+              <input type="password" class="mb-2 h-9 w-full rounded-lg border border-input-border bg-input px-3 text-sm" placeholder={T('currentPassword')} bind:value={oldPw} />
+              <input type="password" class="mb-3 h-9 w-full rounded-lg border border-input-border bg-input px-3 text-sm" placeholder={T('newPassword')} bind:value={newPw} />
+              <button class="h-8 rounded-lg bg-primary px-3.5 text-[13px] font-medium text-on-primary hover:bg-primary-hover" onclick={changePassword}>{T('save')}</button>
+              {#if pwMsg}<p class="mt-2 text-[13px] {pwMsg.ok ? 'text-ok' : 'text-danger'}">{pwMsg.ok ? T('passwordChanged') : T('passwordError')}</p>{/if}
             </div>
-          </div>
-        </div>
-        <div class="mt-6">
-          <h3 class="mb-2 flex items-center gap-1 text-sm font-semibold"><History size={15} /> {T('auditLog')}</h3>
-          <ul class="max-h-64 divide-y divide-line overflow-auto rounded-md border border-line text-xs">
-            {#each audit as e (e.ts + e.action + e.actor)}
-              <li class="flex gap-3 px-3 py-1.5"><span class="whitespace-nowrap text-muted">{fmtTime(e.ts)}</span><span class="font-medium">{e.actor}</span><span class="truncate text-muted">{e.action}</span></li>
-            {/each}
-          </ul>
-        </div>
-      </section>
-    {/if}
-
-    <div class="grid gap-6 md:grid-cols-[260px_1fr]">
-      <!-- Networks -->
-      <section>
-        <div class="mb-3 flex items-center gap-2">
-          <h2 class="text-sm font-semibold uppercase tracking-wide text-muted">{T('networks')}</h2>
-          <button class="ml-auto inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-1 text-xs text-muted hover:text-fg" onclick={loadNetworks}><RefreshCw size={13} /> {T('refresh')}</button>
-        </div>
-        <div class="mb-3 flex gap-2">
-          <input class="min-w-0 flex-1 rounded-md border border-line bg-bg px-3 py-1.5 text-sm" placeholder={T('newNetwork')} bind:value={newNetName} onkeydown={(e) => e.key === 'Enter' && createNetwork()} />
-          <button class="inline-flex items-center gap-1 rounded-md bg-brand px-2.5 py-1.5 text-sm text-white hover:bg-brand-strong" onclick={createNetwork}><Plus size={14} /></button>
-        </div>
-        <ul class="space-y-1">
-          {#each networks as n (n.id)}
-            <li>
-              <button class="flex w-full flex-col items-start rounded-lg border px-3 py-2 text-left {selected?.id === n.id ? 'border-brand bg-brand/10' : 'border-line bg-surface hover:border-brand/40'}" onclick={() => selectNetwork(n)}>
-                <span class="font-medium">{n.name}</span>
-                <span class="font-mono text-xs text-muted">{n.ipv4_pool}</span>
-              </button>
-            </li>
-          {:else}
-            <li class="rounded-lg border border-line bg-surface p-3 text-sm text-muted">{T('noNetworks')}</li>
-          {/each}
-        </ul>
-      </section>
-
-      <!-- Devices -->
-      {#if selected}
-        <section>
-          <div class="mb-3 flex flex-wrap items-center gap-2">
-            <h2 class="text-sm font-semibold uppercase tracking-wide text-muted">{T('devices')} — {selected.name}</h2>
-            <button class="rounded-md border border-danger px-2 py-1 text-xs text-danger" onclick={deleteNetwork}>{T('deleteNetwork')}</button>
-            <label class="ml-auto flex items-center gap-1 text-xs text-muted">{T('expiry')}
-              <select class="rounded-md border border-line bg-surface px-2 py-1.5 text-sm text-fg" bind:value={inviteExpiry}>
-                <option value={60}>{T('min60')}</option>
-                <option value={1440}>{T('hours24')}</option>
-                <option value={10080}>{T('days7')}</option>
-                <option value={0}>{T('noExpiry')}</option>
-              </select>
-            </label>
-            <button class="rounded-md border border-line bg-surface px-3 py-1.5 text-sm hover:border-brand/40" onclick={makeInvite}>{T('generateInvite')}</button>
-          </div>
-
-          {#if invites.length}
-            <div class="mb-4 rounded-xl border border-line bg-surface p-3">
-              <h3 class="mb-2 text-xs font-semibold uppercase tracking-wide text-muted">{T('activeInvites')} · {T('singleUse')}</h3>
-              <ul class="max-h-44 divide-y divide-line overflow-auto text-xs">
-                {#each invites as inv (inv.code)}
-                  <li class="flex items-center gap-2 py-1.5">
-                    <code class="font-mono text-muted">{inv.code.slice(0, 12)}…</code>
-                    {#if inviteStatus(inv) === 'used'}{@render pill(T('used'), 'muted')}
-                    {:else if inviteStatus(inv) === 'expired'}{@render pill(T('expired'), 'danger')}
-                    {:else}{@render pill(T('unused'), 'ok')}{/if}
-                    <span class="ml-auto text-muted">{expiryLabel(inv)}</span>
-                    <button class="rounded border border-line px-2 py-1 text-danger" onclick={() => revokeInvite(inv)}>{T('revoke')}</button>
+            <div>
+              <h3 class="mb-3 flex items-center gap-1.5 text-[15px] font-semibold"><UserPlus size={15} /> {T('admins')}</h3>
+              <ul class="mb-3 divide-y divide-line rounded-lg border border-line">
+                {#each admins as a (a)}
+                  <li class="flex items-center gap-2 px-3 py-2 text-sm">
+                    <span class="font-medium">{a}</span>
+                    {#if a === me}<span class="text-xs text-muted">({T('you')})</span>{/if}
+                    {#if a !== me}<button class="ms-auto text-xs font-medium text-danger hover:underline" onclick={() => removeAdmin(a)}>{T('remove')}</button>{/if}
                   </li>
                 {/each}
               </ul>
-            </div>
-          {/if}
-
-          {#if lastInvite}
-            <div class="mb-4 rounded-xl border border-line bg-surface p-4">
-              <h3 class="mb-2 text-sm font-semibold">{T('inviteShare')}</h3>
-              <label class="mb-1 block text-xs text-muted">{T('publicUrl')}
-                <input class="mt-1 w-full rounded-md border border-line bg-bg px-3 py-1.5 font-mono text-sm" value={publicUrl} oninput={(e) => { publicUrl = e.target.value; localStorage.setItem('fp_public_url', publicUrl) }} />
-              </label>
-              <p class="mb-3 text-xs text-muted">{T('publicUrlHint')}</p>
-              <div class="flex flex-wrap items-start gap-4">
-                <div class="h-36 w-36 shrink-0 rounded-lg border border-line bg-white p-1.5">{@html qrSvg(token)}</div>
-                <div class="min-w-0 flex-1">
-                  <p class="mb-1 text-xs text-muted">{T('joinCommand')}</p>
-                  <div class="mb-3 flex items-start gap-2">
-                    <code class="block min-w-0 flex-1 break-all rounded-md bg-bg px-2 py-1.5 font-mono text-xs text-accent">sudo fluxpeer join {token}</code>
-                    <button class="shrink-0 rounded-md border border-line bg-surface2 px-2 py-1 text-xs hover:text-fg" onclick={() => copyText('sudo fluxpeer join ' + token, 'cmd')}>{copied === 'cmd' ? T('copied') : T('copy')}</button>
-                  </div>
-                  <p class="text-xs text-muted">{T('inviteCode')}: <code class="font-mono text-fg">{lastInvite.code}</code> · {T('expiresUses')} {lastInvite.max_uses ?? '∞'}</p>
-                </div>
+              <div class="flex flex-wrap gap-2">
+                <input class="h-9 min-w-0 flex-1 rounded-lg border border-input-border bg-input px-3 text-sm" placeholder={T('username')} bind:value={newAdminUser} />
+                <input type="password" class="h-9 min-w-0 flex-1 rounded-lg border border-input-border bg-input px-3 text-sm" placeholder={T('password')} bind:value={newAdminPass} />
+                <button class="inline-flex h-9 items-center gap-1 rounded-lg border border-line-strong bg-card px-3 text-[13px] font-medium hover:bg-selected" onclick={addAdmin}><Plus size={14} /> {T('addAdmin')}</button>
               </div>
             </div>
-          {/if}
-
-          <div class="overflow-hidden rounded-xl border border-line">
-            <table class="w-full text-sm">
-              <thead class="bg-surface text-left text-xs uppercase tracking-wide text-muted">
-                <tr>
-                  <th class="px-3 py-2 font-medium">{T('devices')}</th>
-                  <th class="px-3 py-2 font-medium">{T('address')}</th>
-                  <th class="px-3 py-2 font-medium">{T('status')}</th>
-                  <th class="px-3 py-2 text-right font-medium">{T('traffic')}</th>
-                  <th class="px-3 py-2"></th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-line">
-                {#each devices as d (d.id)}
-                  <tr class="cursor-pointer bg-surface/40 hover:bg-surface" onclick={() => openDrawer(d)}>
-                    <td class="px-3 py-2.5 font-medium">{d.name}</td>
-                    <td class="px-3 py-2.5 font-mono text-xs text-muted">{d.address_v4 ?? '—'}</td>
-                    <td class="px-3 py-2.5">
-                      {#if d.status !== 'active'}{@render pill(T('revoked'), 'danger')}
-                      {:else if isOnline(d)}{@render pill(T('online'), 'ok')}
-                      {:else}{@render pill(T('offline'), 'muted')}{/if}
-                    </td>
-                    <td class="px-3 py-2.5 text-right font-mono text-xs">
-                      {#if stats[d.id]}
-                        <div class="text-muted">↓{humanBytes(stats[d.id].rx_bytes)} ↑{humanBytes(stats[d.id].tx_bytes)}</div>
-                        {#if rates[d.id] && (rates[d.id].down || rates[d.id].up)}<div class="text-accent">↓{humanRate(rates[d.id].down)} ↑{humanRate(rates[d.id].up)}</div>{/if}
-                      {:else}<span class="text-muted">—</span>{/if}
-                    </td>
-                    <td class="px-3 py-2.5 text-right">
-                      {#if d.status === 'active'}<button class="text-danger hover:text-danger/80" title={T('revoke')} onclick={(e) => revoke(d, e)}><Trash2 size={15} /></button>{/if}
-                    </td>
-                  </tr>
-                {:else}
-                  <tr><td colspan="5" class="px-3 py-6 text-center text-sm text-muted">{T('noDevices')}</td></tr>
-                {/each}
-              </tbody>
-            </table>
+          </div>
+          <div class="mt-6 border-t border-line pt-5">
+            <h3 class="mb-2.5 flex items-center gap-1.5 text-[15px] font-semibold"><History size={15} /> {T('auditLog')}</h3>
+            <ul class="max-h-64 divide-y divide-line overflow-auto rounded-lg border border-line bg-bg text-xs">
+              {#each audit as e (e.ts + e.action + e.actor)}
+                <li class="flex gap-3 px-3 py-2"><span class="whitespace-nowrap font-mono text-muted" dir="ltr">{fmtTime(e.ts)}</span><span class="font-medium text-fg">{e.actor}</span><span class="truncate text-muted">{e.action}</span></li>
+              {/each}
+            </ul>
           </div>
         </section>
       {/if}
-    </div>
-  </main>
 
-  <!-- Detail drawer -->
-  {#if drawer}
-    <div class="fixed inset-0 z-20 bg-black/50" onclick={closeDrawer} role="presentation"></div>
-    <aside class="fixed inset-y-0 right-0 z-30 w-full max-w-lg overflow-y-auto border-l border-line bg-bg p-6 shadow-2xl font-sans">
-      <div class="mb-4 flex items-center gap-2">
-        {#if drawer.editing}
-          <input class="rounded-md border border-line bg-surface px-2 py-1 text-lg font-semibold" bind:value={drawer.renameVal} onkeydown={(e) => e.key === 'Enter' && renameDevice()} />
-          <button class="rounded-md bg-brand px-2 py-1 text-xs text-white" onclick={renameDevice}>{T('save')}</button>
-          <button class="rounded-md border border-line px-2 py-1 text-xs text-muted" onclick={() => { drawer.editing = false; drawer = drawer }}>{T('cancel')}</button>
+      <div class="grid gap-6 md:grid-cols-[264px_1fr]">
+        <!-- Networks sidebar -->
+        <aside class="rounded-[10px] border border-line-nav bg-nav p-3.5">
+          <div class="mb-3 flex items-center gap-2">
+            <h2 class="text-xs font-semibold uppercase tracking-wide text-muted">{T('networks')}</h2>
+            <button class="ms-auto inline-flex h-7 items-center gap-1 rounded-lg bg-surface px-2 text-xs font-medium text-fg hover:bg-selected" onclick={loadNetworks}><RefreshCw size={12} /> {T('refresh')}</button>
+          </div>
+          <div class="mb-3 flex gap-1.5">
+            <input class="h-9 min-w-0 flex-1 rounded-lg border border-input-border bg-input px-2.5 text-sm text-fg" placeholder={T('newNetwork')} bind:value={newNetName} onkeydown={(e) => e.key === 'Enter' && createNetwork()} />
+            <button class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary text-on-primary hover:bg-primary-hover" title={T('create')} onclick={createNetwork}><Plus size={16} /></button>
+          </div>
+          <ul class="space-y-1">
+            {#each networks as n (n.id)}
+              <li>
+                <button class="flex w-full flex-col items-start rounded-lg border px-3 py-2 text-start transition-colors {selected?.id === n.id ? 'border-focus/20 bg-selected text-primary font-semibold' : 'border-transparent bg-transparent text-fg hover:bg-surface'}" onclick={() => selectNetwork(n)}>
+                  <span class="text-sm">{n.name}</span>
+                  <span class="font-mono text-xs font-normal text-muted" dir="ltr">{n.ipv4_pool}</span>
+                </button>
+              </li>
+            {:else}
+              <li class="rounded-lg border border-line bg-card p-3 text-center text-[13px] text-muted">{T('noNetworks')}</li>
+            {/each}
+          </ul>
+        </aside>
+
+        <!-- Devices main column -->
+        {#if selected}
+          <section class="min-w-0">
+            <div class="mb-4 flex flex-wrap items-center gap-2">
+              <h2 class="text-lg font-semibold text-fg">{selected.name}</h2>
+              <span class="rounded-lg border border-line-strong bg-surface px-2 py-0.5 font-mono text-xs text-muted" dir="ltr">{selected.ipv4_pool}</span>
+              <button class="ms-auto inline-flex h-8 items-center rounded-lg bg-danger-bg px-2.5 text-xs font-medium text-danger hover:opacity-90" onclick={openDeleteNetworkModal}>{T('deleteNetwork')}</button>
+              <label class="flex items-center gap-1.5 text-xs text-muted">{T('expiry')}
+                <select class="h-8 rounded-lg border border-input-border bg-input px-2 text-xs text-fg" bind:value={inviteExpiry}>
+                  <option value={60}>{T('min60')}</option>
+                  <option value={1440}>{T('hours24')}</option>
+                  <option value={10080}>{T('days7')}</option>
+                  <option value={0}>{T('noExpiry')}</option>
+                </select>
+              </label>
+              <button class="h-8 rounded-lg bg-primary px-3 text-[13px] font-medium text-on-primary hover:bg-primary-hover" onclick={makeInvite}>{T('generateInvite')}</button>
+            </div>
+
+            {#if invites.length}
+              <div class="mb-4 rounded-[10px] border border-line bg-card p-4">
+                <h3 class="mb-2.5 text-xs font-semibold uppercase tracking-wide text-muted">{T('activeInvites')} · {T('singleUse')}</h3>
+                <ul class="max-h-44 divide-y divide-line overflow-auto text-xs">
+                  {#each invites as inv (inv.code)}
+                    <li class="flex items-center gap-2 py-2">
+                      <code class="font-mono text-muted" dir="ltr">{inv.code.slice(0, 12)}…</code>
+                      {#if inviteStatus(inv) === 'used'}{@render chip(T('used'), 'neutral')}
+                      {:else if inviteStatus(inv) === 'expired'}{@render chip(T('expired'), 'danger')}
+                      {:else}{@render chip(T('unused'), 'ok')}{/if}
+                      <span class="ms-auto text-muted">{expiryLabel(inv)}</span>
+                      <button class="rounded-lg bg-danger-bg px-2 py-1 text-xs font-medium text-danger hover:opacity-90" onclick={() => openRevokeInviteModal(inv)}>{T('revoke')}</button>
+                    </li>
+                  {/each}
+                </ul>
+              </div>
+            {/if}
+
+            {#if lastInvite}
+              <div class="mb-4 rounded-[10px] border border-line bg-card p-4">
+                <h3 class="mb-2 text-[15px] font-semibold text-fg">{T('inviteShare')}</h3>
+                <label class="mb-1 block text-xs text-muted">{T('publicUrl')}
+                  <input dir="ltr" class="mt-1 h-9 w-full rounded-lg border border-input-border bg-input px-3 font-mono text-sm text-fg" value={publicUrl} oninput={(e) => { publicUrl = e.target.value; localStorage.setItem('fp_public_url', publicUrl) }} />
+                </label>
+                <p class="mb-3 text-xs text-muted">{T('publicUrlHint')}</p>
+                <div class="flex flex-wrap items-start gap-4">
+                  <div class="h-36 w-36 shrink-0 rounded-lg border border-line bg-white p-1.5">{@html qrSvg(token)}</div>
+                  <div class="min-w-0 flex-1">
+                    <p class="mb-1.5 text-xs text-muted">{T('joinCommand')}</p>
+                    <div class="mb-3 flex items-start gap-2">
+                      <code dir="ltr" class="block min-w-0 flex-1 break-all rounded-lg border border-line bg-bg px-2.5 py-2 font-mono text-xs text-fg">sudo fluxpeer join {token}</code>
+                      <button class="h-8 shrink-0 rounded-lg border border-line-strong bg-card px-2.5 text-xs font-medium text-fg hover:bg-selected" onclick={() => copyText('sudo fluxpeer join ' + token, 'cmd')}>{copied === 'cmd' ? T('copied') : T('copy')}</button>
+                    </div>
+                    <p class="text-xs text-muted">{T('inviteCode')}: <code dir="ltr" class="font-mono text-fg">{lastInvite.code}</code> · {T('expiresUses')} {lastInvite.max_uses ?? '∞'}</p>
+                  </div>
+                </div>
+              </div>
+            {/if}
+
+            <div class="overflow-hidden rounded-[10px] border border-line bg-card">
+              <table class="w-full text-sm">
+                <thead class="border-b border-line bg-nav text-start text-xs uppercase tracking-wide text-muted">
+                  <tr>
+                    <th class="px-3.5 py-2.5 text-start font-medium">{T('devices')}</th>
+                    <th class="px-3.5 py-2.5 text-start font-medium">{T('address')}</th>
+                    <th class="px-3.5 py-2.5 text-start font-medium">{T('status')}</th>
+                    <th class="px-3.5 py-2.5 text-end font-medium">{T('traffic')}</th>
+                    <th class="px-3.5 py-2.5"></th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-line">
+                  {#each devices as d (d.id)}
+                    <tr class="cursor-pointer transition-colors hover:bg-surface" onclick={() => openDrawer(d)}>
+                      <td class="px-3.5 py-2.5 font-medium text-fg">{d.name}</td>
+                      <td class="px-3.5 py-2.5 font-mono text-xs text-muted" dir="ltr">{d.address_v4 ?? '—'}</td>
+                      <td class="px-3.5 py-2.5">
+                        {#if d.status !== 'active'}{@render chip(T('revoked'), 'danger')}
+                        {:else if isOnline(d)}{@render chip(T('online'), 'ok')}
+                        {:else}{@render chip(T('offline'), 'neutral')}{/if}
+                      </td>
+                      <td class="px-3.5 py-2.5 text-end font-mono text-xs" dir="ltr">
+                        {#if stats[d.id]}
+                          <div class="text-muted">↓{humanBytes(stats[d.id].rx_bytes)} ↑{humanBytes(stats[d.id].tx_bytes)}</div>
+                          {#if rates[d.id] && (rates[d.id].down || rates[d.id].up)}<div class="text-info">↓{humanRate(rates[d.id].down)} ↑{humanRate(rates[d.id].up)}</div>{/if}
+                        {:else}<span class="text-muted">—</span>{/if}
+                      </td>
+                      <td class="px-3.5 py-2.5 text-end">
+                        {#if d.status === 'active'}<button class="rounded-lg p-1.5 text-danger hover:bg-danger-bg" title={T('revoke')} onclick={(e) => revoke(d, e)}><Trash2 size={15} /></button>{/if}
+                      </td>
+                    </tr>
+                  {:else}
+                    <tr><td colspan="5" class="px-4 py-10 text-center text-[13px] text-muted">{T('noDevices')}</td></tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          </section>
         {:else}
-          <h2 class="text-xl font-bold">{drawer.name}</h2>
-          <button class="text-muted hover:text-fg" title={T('rename')} onclick={() => { drawer.renameVal = drawer.name; drawer.editing = true; drawer = drawer }}><Pencil size={15} /></button>
-          {#if drawer.status === 'active' && isOnline(drawer)}{@render pill(T('online'), 'ok')}{/if}
+          <section class="flex flex-col items-center justify-center rounded-[10px] border border-line bg-card px-8 py-16 text-center">
+            <div class="mb-3 flex h-10 w-10 items-center justify-center rounded-lg bg-surface text-muted">
+              <Network size={20} />
+            </div>
+            <h2 class="text-[17px] font-semibold text-fg">{T('selectNetworkTitle')}</h2>
+            <p class="mt-1 max-w-sm text-[13px] text-muted">{T('selectNetworkHint')}</p>
+          </section>
         {/if}
-        <button class="ml-auto text-muted hover:text-fg" title={T('close')} onclick={closeDrawer}><X size={20} /></button>
+      </div>
+    </main>
+  </div>
+
+  <!-- RF Confirmation Modal -->
+  {#if modal}
+    <div class="fixed inset-0 z-40 flex items-center justify-center p-4" style="background: var(--rf-scrim)" onclick={() => (modal = null)} role="presentation">
+      <div class="rf-elevated w-full max-w-[480px] rounded-xl border border-overlay-border bg-overlay p-6 font-sans" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.key === 'Escape' && (modal = null)} role="dialog" aria-modal="true">
+        <div class="mb-3 flex items-center justify-between gap-2">
+          <h2 class="text-[17px] font-semibold text-fg">
+            {modal.kind === 'deleteNetwork' ? T('deleteNetwork') : T('revoke')}
+          </h2>
+          <button class="rounded-lg p-1 text-muted hover:bg-surface hover:text-fg" onclick={() => (modal = null)} aria-label={T('close')}><X size={18} /></button>
+        </div>
+        {#if modal.kind === 'deleteNetwork'}
+          <p class="mb-3 text-[13px] text-muted">{T('deleteNetworkWarning')} <strong class="text-fg">{modal.network.name}</strong></p>
+          <label class="mb-4 block text-xs text-muted">
+            {T('confirmNetworkId')} <code dir="ltr" class="font-mono text-fg">{modal.network.id}</code>
+            <input dir="ltr" class="mt-1.5 h-9 w-full rounded-lg border border-input-border bg-input px-3 font-mono text-sm text-fg" bind:value={modal.confirmInput} onkeydown={(e) => e.key === 'Enter' && submitModal()} />
+          </label>
+          <div class="flex justify-end gap-2">
+            <button class="h-8 rounded-lg border border-line-strong bg-card px-3.5 text-[13px] font-medium text-fg hover:bg-selected" onclick={() => (modal = null)}>{T('cancel')}</button>
+            <button class="h-8 rounded-lg bg-danger px-3.5 text-[13px] font-medium text-on-danger disabled:opacity-45" disabled={modal.confirmInput.trim() !== modal.network.id} onclick={submitModal}>{T('deleteNetwork')}</button>
+          </div>
+        {:else}
+          <p class="mb-5 text-[13px] text-muted">{T('revokeInviteWarning')} <code dir="ltr" class="font-mono text-fg">{modal.invite.code.slice(0, 12)}…</code></p>
+          <div class="flex justify-end gap-2">
+            <button class="h-8 rounded-lg border border-line-strong bg-card px-3.5 text-[13px] font-medium text-fg hover:bg-selected" onclick={() => (modal = null)}>{T('cancel')}</button>
+            <button class="h-8 rounded-lg bg-danger px-3.5 text-[13px] font-medium text-on-danger" onclick={submitModal}>{T('revoke')}</button>
+          </div>
+        {/if}
+      </div>
+    </div>
+  {/if}
+
+  <!-- RF Right Inspector Drawer (420px) -->
+  {#if drawer}
+    <div class="fixed inset-0 z-20" style="background: var(--rf-scrim)" onclick={closeDrawer} role="presentation"></div>
+    <aside class="rf-elevated fixed inset-y-0 end-0 z-30 w-full max-w-[420px] overflow-y-auto border-s border-line-strong bg-overlay p-5 font-sans">
+      <div class="mb-4 flex items-center gap-2 border-b border-line pb-4">
+        {#if drawer.editing}
+          <input class="h-9 min-w-0 flex-1 rounded-lg border border-input-border bg-input px-2.5 text-base font-semibold text-fg" bind:value={drawer.renameVal} onkeydown={(e) => e.key === 'Enter' && renameDevice()} />
+          <button class="h-8 rounded-lg bg-primary px-2.5 text-xs font-medium text-on-primary" onclick={renameDevice}>{T('save')}</button>
+          <button class="h-8 rounded-lg border border-line-strong bg-card px-2.5 text-xs text-fg" onclick={() => { drawer.editing = false; drawer = drawer }}>{T('cancel')}</button>
+        {:else}
+          <h2 class="text-lg font-semibold text-fg">{drawer.name}</h2>
+          <button class="rounded-lg p-1 text-muted hover:bg-surface hover:text-fg" title={T('rename')} onclick={() => { drawer.renameVal = drawer.name; drawer.editing = true; drawer = drawer }}><Pencil size={15} /></button>
+          {#if drawer.status === 'active' && isOnline(drawer)}{@render chip(T('online'), 'ok')}{/if}
+        {/if}
+        <button class="ms-auto rounded-lg p-1 text-muted hover:bg-surface hover:text-fg" title={T('close')} onclick={closeDrawer}><X size={18} /></button>
       </div>
 
-      <div class="mb-5 flex gap-1 border-b border-line text-sm">
+      <div class="mb-5 grid grid-cols-4 gap-0.5 rounded-[6px] border border-line-soft bg-surface p-0.5 text-xs">
         {#each [['overview', T('overview')], ['config', T('config')], ['traffic', T('traffic')], ['peers', T('peers')]] as [id, label]}
-          <button class="-mb-px border-b-2 px-3 py-2 {tab === id ? 'border-brand text-fg' : 'border-transparent text-muted hover:text-fg'}" onclick={() => (tab = id)}>{label}</button>
+          <button class="rounded-[4px] px-2 py-1.5 transition-colors {tab === id ? 'border border-line bg-card font-semibold text-fg' : 'text-muted hover:text-fg'}" onclick={() => (tab = id)}>{label}</button>
         {/each}
       </div>
 
       {#if tab === 'overview'}
-        <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
-          <dt class="text-muted">{T('deviceId')}</dt><dd class="font-mono">{drawer.id}</dd>
+        <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2.5 text-sm">
+          <dt class="text-muted">{T('deviceId')}</dt><dd class="font-mono text-xs" dir="ltr">{drawer.id}</dd>
           <dt class="text-muted">{T('publicKey')}</dt>
-          <dd class="flex min-w-0 items-center gap-2"><code class="break-all font-mono text-xs">{drawer.wg_public_key}</code><button class="shrink-0 rounded bg-surface2 px-1.5 py-0.5 text-[10px] hover:text-fg" onclick={() => copyText(drawer.wg_public_key, 'pk')}>{copied === 'pk' ? T('copied') : T('copy')}</button></dd>
-          <dt class="text-muted">{T('overlayV4')}</dt><dd class="font-mono">{drawer.address_v4 ?? '—'}</dd>
-          <dt class="text-muted">{T('overlayV6')}</dt><dd class="font-mono text-xs">{drawer.address_v6 ?? '—'}</dd>
+          <dd class="flex min-w-0 items-center gap-2"><code dir="ltr" class="break-all font-mono text-xs">{drawer.wg_public_key}</code><button class="shrink-0 rounded-lg bg-surface px-2 py-0.5 text-[11px] font-medium text-fg hover:bg-selected" onclick={() => copyText(drawer.wg_public_key, 'pk')}>{copied === 'pk' ? T('copied') : T('copy')}</button></dd>
+          <dt class="text-muted">{T('overlayV4')}</dt><dd class="font-mono text-xs" dir="ltr">{drawer.address_v4 ?? '—'}</dd>
+          <dt class="text-muted">{T('overlayV6')}</dt><dd class="font-mono text-xs" dir="ltr">{drawer.address_v6 ?? '—'}</dd>
           <dt class="text-muted">{T('status')}</dt><dd>{T(drawer.status)}</dd>
         </dl>
       {:else if tab === 'config'}
-        <h3 class="mb-2 text-sm font-semibold">{T('editableSettings')}</h3>
-        <div class="space-y-2">
+        <h3 class="mb-2.5 text-sm font-semibold text-fg">{T('editableSettings')}</h3>
+        <div class="space-y-2.5">
           <label class="block text-xs text-muted">{T('mtu')}
-            <input type="number" class="mt-1 w-full rounded-md border border-line bg-surface px-3 py-1.5 text-sm text-fg" bind:value={settings.mtu} placeholder="1420" />
+            <input type="number" dir="ltr" class="mt-1 h-9 w-full rounded-lg border border-input-border bg-input px-3 text-sm text-fg" bind:value={settings.mtu} placeholder="1420" />
           </label>
           <label class="block text-xs text-muted">{T('dns')}
-            <input class="mt-1 w-full rounded-md border border-line bg-surface px-3 py-1.5 text-sm text-fg" bind:value={settings.dnsStr} placeholder="1.1.1.1, 8.8.8.8" />
+            <input dir="ltr" class="mt-1 h-9 w-full rounded-lg border border-input-border bg-input px-3 text-sm text-fg" bind:value={settings.dnsStr} placeholder="1.1.1.1, 8.8.8.8" />
           </label>
           <label class="block text-xs text-muted">{T('endpointOverride')}
-            <input class="mt-1 w-full rounded-md border border-line bg-surface px-3 py-1.5 font-mono text-sm text-fg" bind:value={settings.endpoint} placeholder="203.0.113.5:51820" />
+            <input dir="ltr" class="mt-1 h-9 w-full rounded-lg border border-input-border bg-input px-3 font-mono text-sm text-fg" bind:value={settings.endpoint} placeholder="203.0.113.5:51820" />
           </label>
-          <div class="flex items-center gap-2">
-            <button class="rounded-md bg-brand px-3 py-1.5 text-sm text-white hover:bg-brand-strong" onclick={saveSettings}>{T('save')}</button>
-            {#if settingsMsg?.ok}<span class="text-xs text-ok">{T('saved')}</span>{/if}
-            <span class="ml-auto text-xs text-muted">{T('keepaliveAuto')}</span>
+          <div class="flex items-center gap-2 pt-1">
+            <button class="h-8 rounded-lg bg-primary px-3.5 text-[13px] font-medium text-on-primary hover:bg-primary-hover" onclick={saveSettings}>{T('save')}</button>
+            {#if settingsMsg?.ok}<span class="text-xs font-medium text-ok">{T('saved')}</span>{/if}
+            <span class="ms-auto text-xs text-muted">{T('keepaliveAuto')}</span>
           </div>
         </div>
 
-        <h3 class="mb-2 mt-6 text-sm font-semibold">{T('routes')} · AllowedIPs</h3>
+        <h3 class="mb-2.5 mt-6 text-sm font-semibold text-fg">{T('routes')} · AllowedIPs</h3>
         {#if routes.length}
-          <ul class="mb-2 divide-y divide-line rounded-md border border-line text-xs">
+          <ul class="mb-2.5 divide-y divide-line rounded-lg border border-line text-xs">
             {#each routes as r (r.id)}
-              <li class="flex items-center gap-2 px-3 py-1.5">
-                <code class="font-mono">{r.prefix}</code>
-                {#if r.approved}{@render pill(T('approved'), 'ok')}{:else}{@render pill(T('pending'), 'muted')}{/if}
-                <span class="ml-auto flex gap-3">
-                  {#if !r.approved}<button class="text-ok hover:underline" onclick={() => approveRoute(r)}>{T('approve')}</button>{/if}
-                  <button class="text-danger hover:underline" onclick={() => removeRoute(r)}>{T('remove')}</button>
+              <li class="flex items-center gap-2 px-3 py-2">
+                <code class="font-mono" dir="ltr">{r.prefix}</code>
+                {#if r.approved}{@render chip(T('approved'), 'ok')}{:else}{@render chip(T('pending'), 'warn')}{/if}
+                <span class="ms-auto flex gap-3">
+                  {#if !r.approved}<button class="font-medium text-ok hover:underline" onclick={() => approveRoute(r)}>{T('approve')}</button>{/if}
+                  <button class="font-medium text-danger hover:underline" onclick={() => removeRoute(r)}>{T('remove')}</button>
                 </span>
               </li>
             {/each}
           </ul>
         {/if}
-        <div class="mb-2 flex items-center gap-2 rounded-md border border-line bg-surface2 px-3 py-2 text-sm">
-          <span class="font-medium">{T('exitNode')}</span>
-          <span class="hidden text-xs text-muted sm:inline">{T('exitNodeHint')}</span>
+        <div class="mb-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-line bg-surface px-3 py-2.5 text-sm">
+          <span class="font-medium text-fg">{T('exitNode')}</span>
+          <span class="text-xs text-muted">{T('exitNodeHint')}</span>
           {#if exitRoute && exitRoute.approved}
-            {@render pill(T('enabled'), 'ok')}
+            {@render chip(T('enabled'), 'ok')}
             {#if cfg && typeof cfg.self_exit === 'boolean'}
               <span class="text-xs {cfg.self_exit ? 'text-ok' : 'text-muted'}">{cfg.self_exit ? T('exitEffective') : T('exitNotEffective')}</span>
             {/if}
-            <button class="ml-auto rounded-md border border-line bg-surface px-2.5 py-1 text-xs text-danger hover:underline" onclick={unsetExit}>{T('disableExit')}</button>
+            <button class="ms-auto h-7 rounded-lg bg-danger-bg px-2.5 text-xs font-medium text-danger hover:opacity-90" onclick={unsetExit}>{T('disableExit')}</button>
           {:else}
-            <button class="ml-auto rounded-md bg-brand px-2.5 py-1 text-xs text-white hover:bg-brand-strong" onclick={setAsExit}>{exitRoute ? T('approveExit') : T('makeExit')}</button>
+            <button class="ms-auto h-7 rounded-lg bg-primary px-2.5 text-xs font-medium text-on-primary hover:bg-primary-hover" onclick={setAsExit}>{exitRoute ? T('approveExit') : T('makeExit')}</button>
           {/if}
         </div>
         <div class="flex gap-2">
-          <input class="min-w-0 flex-1 rounded-md border border-line bg-surface px-3 py-1.5 text-sm" placeholder={T('subnetPrefix')} bind:value={routePrefix} onkeydown={(e) => e.key === 'Enter' && advertise()} />
-          <button class="rounded-md border border-line bg-surface2 px-3 py-1.5 text-sm" onclick={advertise}>{T('advertiseRoute')}</button>
+          <input dir="ltr" class="h-9 min-w-0 flex-1 rounded-lg border border-input-border bg-input px-3 text-sm text-fg" placeholder={T('subnetPrefix')} bind:value={routePrefix} onkeydown={(e) => e.key === 'Enter' && advertise()} />
+          <button class="h-9 rounded-lg border border-line-strong bg-card px-3 text-[13px] font-medium text-fg hover:bg-selected" onclick={advertise}>{T('advertiseRoute')}</button>
         </div>
 
         <div class="mt-6 flex items-center">
-          <h3 class="text-sm font-semibold">{T('generatedConfig')}</h3>
-          <button class="ml-auto inline-flex items-center gap-1 rounded-md border border-line bg-surface2 px-2 py-1 text-xs hover:text-fg" onclick={() => copyText(wgConf(drawer, cfg), 'conf')}><Copy size={12} /> {copied === 'conf' ? T('copied') : T('copyConfig')}</button>
+          <h3 class="text-sm font-semibold text-fg">{T('generatedConfig')}</h3>
+          <button class="ms-auto inline-flex h-7 items-center gap-1 rounded-lg bg-surface px-2.5 text-xs font-medium text-fg hover:bg-selected" onclick={() => copyText(wgConf(drawer, cfg), 'conf')}><Copy size={12} /> {copied === 'conf' ? T('copied') : T('copyConfig')}</button>
         </div>
-        <p class="mb-1 text-xs text-muted">{T('managedNote')}</p>
-        <pre class="overflow-x-auto rounded-lg border border-line bg-surface p-3 font-mono text-xs leading-relaxed text-fg">{wgConf(drawer, cfg) || '…'}</pre>
+        <p class="mb-1.5 text-xs text-muted">{T('managedNote')}</p>
+        <pre dir="ltr" class="overflow-x-auto rounded-lg border border-line bg-bg p-3 font-mono text-xs leading-relaxed text-fg">{wgConf(drawer, cfg) || '…'}</pre>
       {:else if tab === 'traffic'}
         <div class="mb-4 grid grid-cols-2 gap-3">
-          <div class="rounded-lg border border-line bg-surface p-3">
+          <div class="rounded-[10px] border border-line bg-bg p-3.5">
             <div class="text-xs text-muted">↓ {T('received')} · {T('total')}</div>
-            <div class="text-lg font-semibold">{humanBytes(dstats?.rx_bytes ?? 0)}</div>
-            <div class="text-xs text-accent">{humanRate(rate.down)}</div>
+            <div class="mt-1 font-mono text-lg font-semibold text-fg" dir="ltr">{humanBytes(dstats?.rx_bytes ?? 0)}</div>
+            <div class="font-mono text-xs text-info" dir="ltr">{humanRate(rate.down)}</div>
           </div>
-          <div class="rounded-lg border border-line bg-surface p-3">
+          <div class="rounded-[10px] border border-line bg-bg p-3.5">
             <div class="text-xs text-muted">↑ {T('sent')} · {T('total')}</div>
-            <div class="text-lg font-semibold">{humanBytes(dstats?.tx_bytes ?? 0)}</div>
-            <div class="text-xs text-accent">{humanRate(rate.up)}</div>
+            <div class="mt-1 font-mono text-lg font-semibold text-fg" dir="ltr">{humanBytes(dstats?.tx_bytes ?? 0)}</div>
+            <div class="font-mono text-xs text-info" dir="ltr">{humanRate(rate.up)}</div>
           </div>
         </div>
-        <div class="flex items-center gap-1 text-xs text-muted"><Activity size={12} /> {T('now')} · {T('realtime') || 'live'}</div>
+        <div class="flex items-center gap-1.5 text-xs text-muted"><Activity size={12} /> {T('now')} · {T('realtime')}</div>
         <ul class="mt-2 divide-y divide-line rounded-lg border border-line text-xs">
           {#each (dstats?.peers || []).filter((p) => p.rx_bytes || p.tx_bytes) as p}
             <li class="flex items-center gap-2 px-3 py-2">
-              <code class="font-mono text-muted">{p.public_key.slice(0, 10)}…</code>
-              <span class="rounded bg-surface2 px-1.5 py-0.5 text-[10px] text-muted">{p.transport}</span>
-              <span class="ml-auto font-mono">↓{humanBytes(p.rx_bytes)} ↑{humanBytes(p.tx_bytes)}</span>
+              <code class="font-mono text-muted" dir="ltr">{p.public_key.slice(0, 10)}…</code>
+              {@render chip(p.transport, p.transport?.toLowerCase().includes('relay') ? 'warn' : 'neutral')}
+              <span class="ms-auto font-mono" dir="ltr">↓{humanBytes(p.rx_bytes)} ↑{humanBytes(p.tx_bytes)}</span>
             </li>
           {:else}
-            <li class="px-3 py-3 text-center text-muted">{T('noPeers')}</li>
+            <li class="px-3 py-4 text-center text-muted">{T('noPeers')}</li>
           {/each}
         </ul>
       {:else if tab === 'peers'}
@@ -638,15 +730,15 @@
           {#each peerRows(cfg, dstats) as p}
             <li class="px-3 py-2.5">
               <div class="flex items-center gap-2">
-                <code class="font-mono text-muted">{p.wg_public_key.slice(0, 12)}…</code>
-                {#if p.live}<span class="rounded bg-surface2 px-1.5 py-0.5 text-[10px] text-muted">{p.live.transport}</span>{/if}
-                {#if p.live?.last_handshake_unix}<span class="ml-auto text-muted">{ago(p.live.last_handshake_unix)}</span>{/if}
+                <code class="font-mono text-muted" dir="ltr">{p.wg_public_key.slice(0, 12)}…</code>
+                {#if p.live}{@render chip(p.live.transport, p.live.transport?.toLowerCase().includes('relay') ? 'warn' : 'neutral')}{/if}
+                {#if p.live?.last_handshake_unix}<span class="ms-auto text-muted">{ago(p.live.last_handshake_unix)}</span>{/if}
               </div>
-              <div class="mt-1 text-muted">AllowedIPs: <span class="font-mono text-fg">{(p.allowed_ips || []).join(', ') || '—'}</span></div>
-              {#if p.endpoints?.length}<div class="text-muted">Endpoint: <span class="font-mono text-fg">{p.endpoints[0]}</span></div>{/if}
+              <div class="mt-1 text-muted">AllowedIPs: <span class="font-mono text-fg" dir="ltr">{(p.allowed_ips || []).join(', ') || '—'}</span></div>
+              {#if p.endpoints?.length}<div class="text-muted">Endpoint: <span class="font-mono text-fg" dir="ltr">{p.endpoints[0]}</span></div>{/if}
             </li>
           {:else}
-            <li class="px-3 py-3 text-center text-muted">{T('noPeers')}</li>
+            <li class="px-3 py-4 text-center text-muted">{T('noPeers')}</li>
           {/each}
         </ul>
       {/if}
