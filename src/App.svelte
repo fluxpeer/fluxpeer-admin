@@ -1,7 +1,15 @@
 <script>
   import { onMount } from 'svelte'
-  import { Plus, Trash2, RefreshCw, LogOut, LogIn, Settings, UserPlus, KeyRound, History, Pencil, X, Copy, Activity, Network, Sun, Moon, Monitor, AlertTriangle } from '@lucide/svelte'
+  import { Plus, Trash2, RefreshCw, LogOut, LogIn, Settings, UserPlus, KeyRound, History, Pencil, X, Copy, Activity, Network, Sun, Moon, Monitor, AlertTriangle, Shield } from '@lucide/svelte'
   import { api, joinToken } from './api.js'
+  import {
+    CONFIDENTIALITY_MODES,
+    TLS_LINK_MODES,
+    buildDeviceSettingsPayload,
+    classifyPolicyError,
+    createAsyncGuard,
+    peerSecuritySummary,
+  } from './security.js'
   import qrcode from 'qrcode-generator'
   import { t, LANGS, isRtl } from './i18n.js'
   import Mark from './Mark.svelte'
@@ -39,8 +47,23 @@
   // RF Modal state (replaces browser confirm/prompt)
   let modal = $state(null) // { kind: 'deleteNetwork' | 'revokeInvite', network?, invite?, confirmInput? }
 
+  // Network security policy state (independent from device settings)
+  let secPolicy = $state(null)
+  let secEtag = $state('')
+  let secDraft = $state({
+    peer_confidentiality: 'legacy',
+    peer_authentication: 'authenticated-classical',
+    control_tls: 'legacy',
+    relay_tls_when_used: 'legacy',
+    max_offline_seconds: '',
+  })
+  let secSaving = $state(false)
+  let secStatus = $state(null) // { kind: 'ok'|'conflict'|'unsupported'|'error', message, affectedDevices? }
+  const netGuard = createAsyncGuard()
+
   // Detail drawer
   let drawer = $state(null) // the device object, or null
+  const drawerGuard = createAsyncGuard()
   let tab = $state('overview')
   let cfg = $state(null) // device config (peers/allowed-ips)
   let dstats = $state(null) // device /stats (per-peer + totals)
@@ -108,7 +131,13 @@
     loginError = false
     try { const r = await api.login(username.trim(), password); password = ''; me = r.username; authed = true; loadNetworks() } catch (e) { loginError = true }
   }
-  function signOut() { api.logout(); authed = false; showSettings = false; networks = []; selected = null; devices = []; lastInvite = null; drawer = null; modal = null }
+  function signOut() {
+    api.logout()
+    netGuard.invalidate()
+    drawerGuard.invalidate()
+    authed = false; showSettings = false; networks = []; selected = null; devices = []; lastInvite = null; drawer = null; modal = null
+    secPolicy = null; secEtag = ''; secStatus = null
+  }
 
   async function guard(fn) {
     error = null
@@ -160,9 +189,81 @@
       })
     }
   }
+  function applyPolicyToDraft(policy, etag) {
+    secPolicy = policy
+    secEtag = etag || ''
+    secDraft = {
+      peer_confidentiality: policy?.peer_confidentiality || 'legacy',
+      peer_authentication: policy?.peer_authentication || 'authenticated-classical',
+      control_tls: policy?.control_tls || 'legacy',
+      relay_tls_when_used: policy?.relay_tls_when_used || 'legacy',
+      max_offline_seconds: policy?.max_offline_seconds != null ? String(policy.max_offline_seconds) : '',
+    }
+  }
+  async function loadSecurityPolicy(networkId, guardToken = null) {
+    secStatus = null
+    try {
+      const { data, etag } = await api.getSecurityPolicy(networkId)
+      if (guardToken != null && !netGuard.isCurrent(guardToken)) return
+      const policy = data?.policy || data
+      applyPolicyToDraft(policy, etag || (policy?.policy_revision != null ? `"rev-${policy.policy_revision}"` : ''))
+    } catch (e) {
+      if (guardToken != null && !netGuard.isCurrent(guardToken)) return
+      if (e.sessionExpired && !api.isAuthed()) { signOut(); return }
+      const info = classifyPolicyError(e)
+      secPolicy = null
+      secEtag = ''
+      secStatus = { kind: info.kind, message: info.message }
+    }
+  }
+  async function saveSecurityPolicy() {
+    if (!selected || !secPolicy || secSaving) return
+    const networkId = selected.id
+    const tokenAtStart = netGuard.next()
+    secSaving = true
+    secStatus = null
+    try {
+      const maxOffline = String(secDraft.max_offline_seconds || '').trim()
+      const payload = {
+        schema_version: secPolicy.schema_version ?? 1,
+        peer_confidentiality: secDraft.peer_confidentiality,
+        peer_authentication: secDraft.peer_authentication,
+        control_tls: secDraft.control_tls,
+        relay_tls_when_used: secDraft.relay_tls_when_used,
+        legacy_exceptions: secDraft.peer_confidentiality === 'hybrid-required' ? [] : (secPolicy.legacy_exceptions || []),
+        ...(maxOffline !== '' ? { max_offline_seconds: Number(maxOffline) } : {}),
+      }
+      const { data, etag } = await api.putSecurityPolicy(networkId, payload, secEtag)
+      if (!netGuard.isCurrent(tokenAtStart)) return
+      const nextPolicy = data?.policy || data
+      applyPolicyToDraft(nextPolicy, etag || (nextPolicy?.policy_revision != null ? `"rev-${nextPolicy.policy_revision}"` : secEtag))
+      const affected = data?.affected_devices
+      secStatus = {
+        kind: 'ok',
+        message: affected != null
+          ? `Saved rev ${nextPolicy.policy_revision} (${affected} active device${affected === 1 ? '' : 's'} notified)`
+          : `Saved rev ${nextPolicy.policy_revision}`,
+      }
+    } catch (e) {
+      if (!netGuard.isCurrent(tokenAtStart)) return
+      if (e.sessionExpired && !api.isAuthed()) { signOut(); return }
+      const info = classifyPolicyError(e)
+      secStatus = { kind: info.kind, message: info.message }
+    } finally {
+      if (netGuard.isCurrent(tokenAtStart)) secSaving = false
+    }
+  }
+
   async function selectNetwork(n) {
-    selected = n; lastInvite = null; drawer = null
-    await guard(async () => { devices = await api.listDevices(n.id); await refreshStats(); await loadInvites() })
+    const tokenAtStart = netGuard.next()
+    drawerGuard.invalidate()
+    selected = n; lastInvite = null; drawer = null; secPolicy = null; secEtag = ''; secStatus = null
+    await guard(async () => {
+      const devs = await api.listDevices(n.id)
+      if (!netGuard.isCurrent(tokenAtStart)) return
+      devices = devs
+      await Promise.all([refreshStats(), loadInvites(), loadSecurityPolicy(n.id, tokenAtStart)])
+    })
   }
   async function loadInvites() { if (!selected) return; try { invites = await api.listInvites(selected.id) } catch (e) { if (e.status === 401 || e.status === 403) reportError(e) } }
   function inviteStatus(inv) {
@@ -211,36 +312,44 @@
 
   // --- drawer ---
   async function openDrawer(d) {
+    const reqToken = drawerGuard.next()
     drawer = d; tab = 'overview'; cfg = null; dstats = null; sample = null; rate = { down: 0, up: 0 }; routePrefix = ''; routes = []
     settings = { mtu: '', dnsStr: '', endpoint: '' }; settingsMsg = null
     await guard(async () => {
-      cfg = await api.deviceConfig(d.id)
-      routes = await api.deviceRoutes(d.id)
-      const s = await api.deviceSettings(d.id)
+      const [c, r, s] = await Promise.all([
+        api.deviceConfig(d.id),
+        api.deviceRoutes(d.id),
+        api.deviceSettings(d.id),
+      ])
+      if (!drawerGuard.isCurrent(reqToken)) return
+      cfg = c
+      routes = r
       settings = { mtu: s.mtu ?? '', dnsStr: (s.dns || []).join(', '), endpoint: s.endpoint ?? '' }
     })
   }
   async function saveSettings() {
     if (!drawer) return
+    const deviceId = drawer.id
+    const reqToken = drawerGuard.next()
     settingsMsg = null
     await guard(async () => {
-      const body = {}
-      if (settings.mtu !== '' && settings.mtu != null) body.mtu = Number(settings.mtu)
-      const dns = settings.dnsStr.split(',').map((x) => x.trim()).filter(Boolean)
-      if (dns.length) body.dns = dns
-      if (settings.endpoint.trim()) body.endpoint = settings.endpoint.trim()
-      await api.setDeviceSettings(drawer.id, body)
-      cfg = await api.deviceConfig(drawer.id)
+      const body = buildDeviceSettingsPayload(settings)
+      await api.setDeviceSettings(deviceId, body)
+      const nextCfg = await api.deviceConfig(deviceId)
+      if (!drawerGuard.isCurrent(reqToken)) return
+      cfg = nextCfg
       settingsMsg = { ok: true }
     })
   }
-  function closeDrawer() { drawer = null }
+  function closeDrawer() { drawerGuard.invalidate(); drawer = null }
   async function approveRoute(r) { await guard(async () => { await api.approveRoute(r.id); routes = await api.deviceRoutes(drawer.id); cfg = await api.deviceConfig(drawer.id) }) }
   async function removeRoute(r) { await guard(async () => { await api.deleteRoute(r.id); routes = await api.deviceRoutes(drawer.id); cfg = await api.deviceConfig(drawer.id) }) }
   async function loadDeviceStats() {
     if (!drawer) return
+    const deviceId = drawer.id
     try {
-      const s = await api.deviceStats(drawer.id)
+      const s = await api.deviceStats(deviceId)
+      if (!drawer || drawer.id !== deviceId) return
       if (sample && s.updated_at > sample.at) {
         const dt = s.updated_at - sample.at
         rate = { down: (s.rx_bytes - sample.rx) / dt, up: (s.tx_bytes - sample.tx) / dt }
@@ -333,7 +442,7 @@
     return () => clearInterval(id)
   })
   $effect(() => {
-    if (!drawer || tab !== 'traffic') return
+    if (!drawer || (tab !== 'traffic' && tab !== 'peers')) return
     loadDeviceStats()
     const id = setInterval(loadDeviceStats, 2000)
     return () => clearInterval(id)
@@ -487,6 +596,48 @@
                 </select>
               </label>
               <button class="h-8 rounded-lg bg-primary px-3 text-[13px] font-medium text-on-primary hover:bg-primary-hover" onclick={makeInvite}>{T('generateInvite')}</button>
+            </div>
+
+            <div class="mb-4 rounded-[10px] border border-line bg-card p-4">
+              <div class="mb-3 flex flex-wrap items-center gap-2">
+                <h3 class="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted"><Shield size={13} /> Security Policy</h3>
+                {#if secPolicy}
+                  <span class="rounded-lg border border-line-strong bg-surface px-2 py-0.5 font-mono text-[11px] text-muted" dir="ltr">rev {secPolicy.policy_revision}</span>
+                  {#if secEtag}<span class="font-mono text-[11px] text-muted" dir="ltr">ETag {secEtag}</span>{/if}
+                {/if}
+                <button class="ms-auto inline-flex h-7 items-center gap-1 rounded-lg bg-surface px-2 text-xs font-medium text-fg hover:bg-selected" onclick={() => selected && loadSecurityPolicy(selected.id)}><RefreshCw size={12} /> {T('refresh')}</button>
+              </div>
+              {#if secPolicy}
+                <div class="grid gap-3 md:grid-cols-3">
+                  <label class="block text-xs text-muted">peer_confidentiality
+                    <select class="mt-1 h-9 w-full rounded-lg border border-input-border bg-input px-2.5 text-xs text-fg" bind:value={secDraft.peer_confidentiality}>
+                      {#each CONFIDENTIALITY_MODES as m}<option value={m}>{m}</option>{/each}
+                    </select>
+                  </label>
+                  <label class="block text-xs text-muted">control_tls
+                    <select class="mt-1 h-9 w-full rounded-lg border border-input-border bg-input px-2.5 text-xs text-fg" bind:value={secDraft.control_tls}>
+                      {#each TLS_LINK_MODES as m}<option value={m}>{m}</option>{/each}
+                    </select>
+                  </label>
+                  <label class="block text-xs text-muted">relay_tls_when_used
+                    <select class="mt-1 h-9 w-full rounded-lg border border-input-border bg-input px-2.5 text-xs text-fg" bind:value={secDraft.relay_tls_when_used}>
+                      {#each TLS_LINK_MODES as m}<option value={m}>{m}</option>{/each}
+                    </select>
+                  </label>
+                </div>
+                <div class="mt-3 flex flex-wrap items-center gap-2">
+                  <button class="h-8 rounded-lg bg-primary px-3.5 text-[13px] font-medium text-on-primary hover:bg-primary-hover disabled:opacity-45" disabled={secSaving} onclick={saveSecurityPolicy}>{T('save')}</button>
+                  <span class="text-[11px] text-muted">peer_authentication: <code class="font-mono text-fg" dir="ltr">{secDraft.peer_authentication}</code> (PQ identity unsupported)</span>
+                </div>
+              {/if}
+              {#if secStatus}
+                <div class="mt-3 flex flex-wrap items-center gap-2 rounded-[6px] px-3 py-2 text-xs {secStatus.kind === 'ok' ? 'bg-ok-bg text-ok' : secStatus.kind === 'unsupported' ? 'border border-line bg-surface text-muted' : 'bg-danger-bg text-danger'}">
+                  <span class="flex-1">{secStatus.message}</span>
+                  {#if secStatus.kind === 'conflict' || secStatus.kind === 'precondition_required'}
+                    <button class="rounded-lg border border-line-strong bg-card px-2.5 py-1 text-xs font-medium text-fg hover:bg-selected" onclick={() => selected && loadSecurityPolicy(selected.id)}>Reload Latest</button>
+                  {/if}
+                </div>
+              {/if}
             </div>
 
             {#if invites.length}
@@ -728,12 +879,24 @@
       {:else if tab === 'peers'}
         <ul class="divide-y divide-line rounded-lg border border-line text-xs">
           {#each peerRows(cfg, dstats) as p}
+            {@const sec = peerSecuritySummary(p.live, cfg?.security?.policy_revision ?? secPolicy?.policy_revision ?? null, NOW())}
             <li class="px-3 py-2.5">
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center gap-1.5">
                 <code class="font-mono text-muted" dir="ltr">{p.wg_public_key.slice(0, 12)}…</code>
                 {#if p.live}{@render chip(p.live.transport, p.live.transport?.toLowerCase().includes('relay') ? 'warn' : 'neutral')}{/if}
+                {@render chip(`peer:${sec.peerState}`, sec.peerState === 'hybrid-active' ? 'ok' : sec.peerState === 'blocked' ? 'danger' : 'neutral')}
+                {#if sec.relayState}{@render chip(`relay:${sec.relayState}`, sec.relayState === 'hybrid-active' ? 'ok' : sec.relayState === 'blocked' ? 'danger' : 'neutral')}{/if}
+                {@render chip(sec.freshness.status, sec.freshness.status === 'fresh' ? 'ok' : sec.freshness.status === 'stale' ? 'warn' : 'neutral')}
                 {#if p.live?.last_handshake_unix}<span class="ms-auto text-muted">{ago(p.live.last_handshake_unix)}</span>{/if}
               </div>
+              {#if sec.requiredRevision || sec.appliedRevision || sec.peerReason}
+                <div class="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted" dir="ltr">
+                  {#if sec.requiredRevision || sec.appliedRevision}
+                    <span class={sec.revisionMismatch ? 'font-semibold text-warn' : ''}>rev req:{sec.requiredRevision ?? '—'} app:{sec.appliedRevision ?? '—'}</span>
+                  {/if}
+                  {#if sec.peerReason}<span class="text-danger">reason:{sec.peerReason}</span>{/if}
+                </div>
+              {/if}
               <div class="mt-1 text-muted">AllowedIPs: <span class="font-mono text-fg" dir="ltr">{(p.allowed_ips || []).join(', ') || '—'}</span></div>
               {#if p.endpoints?.length}<div class="text-muted">Endpoint: <span class="font-mono text-fg" dir="ltr">{p.endpoints[0]}</span></div>{/if}
             </li>

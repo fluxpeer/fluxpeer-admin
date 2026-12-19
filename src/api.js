@@ -14,19 +14,28 @@ function setToken(t) {
   else localStorage.removeItem(TKEY)
 }
 
-async function req(method, path, body) {
+async function req(method, path, body, extraHeaders = null, withMeta = false) {
   const requestToken = token
   const revision = tokenRevision
-  const opts = { method, headers: {} }
+  const opts = { method, headers: { ...(extraHeaders || {}) } }
   if (requestToken) opts.headers['authorization'] = `Bearer ${requestToken}`
   if (body !== undefined) {
     opts.headers['content-type'] = 'application/json'
     opts.body = JSON.stringify(body)
   }
   const r = await fetch(`${BASE}${path}`, opts)
+  const etag = r.headers?.get?.('etag') || ''
   if (!r.ok) {
     const e = new Error(`${method} ${path} → HTTP ${r.status}`)
     e.status = r.status
+    e.etag = etag
+    e.body = null
+    try {
+      const raw = await r.text()
+      if (raw) {
+        try { e.body = JSON.parse(raw) } catch { e.body = { error: raw } }
+      }
+    } catch { /* ignore unreadable error body */ }
     e.sessionExpired = false
     if (r.status === 401 && requestToken && path !== '/admin/login') {
       let expired = path === '/admin/me'
@@ -45,7 +54,8 @@ async function req(method, path, body) {
     throw e
   }
   const text = await r.text()
-  return text ? JSON.parse(text) : null
+  const data = text ? JSON.parse(text) : null
+  return withMeta ? { data, etag } : data
 }
 
 export const api = {
@@ -71,6 +81,15 @@ export const api = {
   deviceConfig: (deviceId) => req('GET', `/devices/${deviceId}/config`),
   deviceSettings: (deviceId) => req('GET', `/devices/${deviceId}/settings`),
   setDeviceSettings: (deviceId, settings) => req('PUT', `/devices/${deviceId}/settings`, settings),
+  getSecurityPolicy: (networkId) => req('GET', `/networks/${encodeURIComponent(networkId)}/security-policy`, undefined, null, true),
+  putSecurityPolicy: (networkId, policy, ifMatch) =>
+    req(
+      'PUT',
+      `/networks/${encodeURIComponent(networkId)}/security-policy`,
+      policy,
+      ifMatch ? { 'if-match': ifMatch } : null,
+      true,
+    ),
   deviceStats: (deviceId) => req('GET', `/devices/${deviceId}/stats`),
   networkStats: (networkId) => req('GET', `/networks/${networkId}/stats`),
   advertiseRoute: (deviceId, prefix) => req('POST', `/devices/${deviceId}/routes`, { prefix }),

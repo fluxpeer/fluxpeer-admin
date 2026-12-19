@@ -129,3 +129,55 @@ test('network deletion and invite revocation use authenticated scoped DELETE req
     assert.equal(options.headers.authorization, 'Bearer session-old')
   }
 })
+
+test('security policy GET captures ETag and PUT sends If-Match and surfaces 412 conflict', async () => {
+  const { api } = await fixture()
+  const calls = []
+  const replies = [
+    new Response(
+      JSON.stringify({ schema_version: 1, policy_revision: '3', peer_confidentiality: 'legacy' }),
+      { status: 200, headers: { etag: '"rev-3"' } },
+    ),
+    new Response(
+      JSON.stringify({ error: 'etag mismatch', current_etag: '"rev-4"' }),
+      { status: 412, headers: { etag: '"rev-4"' } },
+    ),
+    new Response(
+      JSON.stringify({ policy: { schema_version: 1, policy_revision: '5', peer_confidentiality: 'hybrid-preferred' }, affected_devices: 2 }),
+      { status: 200, headers: { etag: '"rev-5"' } },
+    ),
+  ]
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, options })
+    return replies.shift()
+  }
+
+  const loaded = await api.getSecurityPolicy('net/1')
+  assert.equal(loaded.etag, '"rev-3"')
+  assert.equal(loaded.data.policy_revision, '3')
+  assert.equal(calls[0].url, '/api/v1/networks/net%2F1/security-policy')
+
+  await assert.rejects(
+    api.putSecurityPolicy('net/1', { schema_version: 1, peer_confidentiality: 'hybrid-preferred' }, '"rev-3"'),
+    (e) => e.status === 412 && e.etag === '"rev-4"' && e.body?.current_etag === '"rev-4"',
+  )
+  assert.equal(calls[1].options.headers['if-match'], '"rev-3"')
+
+  const saved = await api.putSecurityPolicy('net/1', { schema_version: 1, peer_confidentiality: 'hybrid-preferred' }, '"rev-4"')
+  assert.equal(calls[2].options.headers['if-match'], '"rev-4"')
+  assert.equal(saved.etag, '"rev-5"')
+  assert.equal(saved.data.affected_devices, 2)
+})
+
+test('ordinary setDeviceSettings never touches security policy endpoint or fields', async () => {
+  const { api } = await fixture()
+  const calls = sequence([response(200, { ok: true })])
+  await api.setDeviceSettings('dev-9', { mtu: 1380, dns: ['1.1.1.1'] })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, '/api/v1/devices/dev-9/settings')
+  assert.equal(calls[0].opts.method, 'PUT')
+  const sent = JSON.parse(calls[0].opts.body)
+  assert.deepEqual(sent, { mtu: 1380, dns: ['1.1.1.1'] })
+  assert.equal('security' in sent, false)
+  assert.equal('peer_confidentiality' in sent, false)
+})
